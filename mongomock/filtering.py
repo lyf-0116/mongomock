@@ -58,6 +58,42 @@ def filter_applies(search_filter, document, user_vars=None):
     return _filterer_inst.apply(search_filter, document, user_vars=user_vars)
 
 
+def extract_equalities(search_filter):
+    """Extracts the field equalities from a filter, to seed an upserted document.
+
+    Only the conditions that constrain a field to a single value can be turned
+    into document fields: plain equalities, $eq, single-element $in, and
+    conditions nested in $and. Everything else ($gt, $or, multi-element $in,
+    regular expressions, ...) is left out.
+    """
+    equalities = {}
+    for key, search in search_filter.items():
+        if key == '$and':
+            for sub_filter in search:
+                equalities.update(extract_equalities(sub_filter))
+            continue
+        if key.startswith('$'):
+            continue
+        if isinstance(search, dict):
+            if not any(subkey.startswith('$') for subkey in search):
+                # Equality on a subdocument, e.g. {'a': {'b': 1}}.
+                equalities[key] = search
+            elif '$eq' in search:
+                equalities[key] = search['$eq']
+            elif (
+                set(search) == {'$in'}
+                and isinstance(search['$in'], (list, tuple))
+                and len(search['$in']) == 1
+                and not isinstance(search['$in'][0], _RE_TYPES)
+            ):
+                equalities[key] = search['$in'][0]
+            continue
+        if isinstance(search, _RE_TYPES):
+            continue
+        equalities[key] = search
+    return equalities
+
+
 class _Filterer:
     """An object to help applying a filter, using the MongoDB query language."""
 

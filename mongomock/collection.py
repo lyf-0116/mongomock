@@ -846,15 +846,25 @@ class Collection:
                     continue
                 # For upsert operation we have first to create a fake existing_document,
                 # update it like a regular one, then finally insert it
-                if spec.get('_id') is not None:
-                    _id = spec['_id']
+                equalities = filtering.extract_equalities(spec)
+                if equalities.get('_id') is not None:
+                    _id = equalities['_id']
                 elif not isinstance(document, list) and document.get('_id') is not None:
                     _id = document['_id']
                 else:
                     _id = ObjectId()
-                to_insert = dict(spec, _id=_id)
+                to_insert = dict(equalities, _id=_id)
                 to_insert = self._expand_dots(to_insert)
-                to_insert, _ = self._discard_operators(to_insert)
+                # Verify that the seeded document matches the equalities it was
+                # built from. Keys with empty path components (e.g. 'a.b.') are
+                # kept in the document but cannot be checked with dot notation.
+                verifiable = {
+                    key: value for key, value in equalities.items() if all(key.split('.'))
+                }
+                if not filtering.filter_applies(verifiable, to_insert):
+                    raise WriteError(
+                        f'The document created for the upsert does not match the filter: {spec}'
+                    )
                 existing_document = to_insert
                 was_insert = True
             else:
@@ -1248,20 +1258,6 @@ class Collection:
                 paths[key] = k
             sub_expanded[key_parts[-1]] = v
         return expanded
-
-    def _discard_operators(self, doc):
-        if not doc or not isinstance(doc, dict):
-            return doc, False
-        new_doc = OrderedDict()
-        for k, v in doc.items():
-            if k == '$eq':
-                return v, False
-            if k.startswith('$'):
-                continue
-            new_v, discarded = self._discard_operators(v)
-            if not discarded:
-                new_doc[k] = new_v
-        return new_doc, not bool(new_doc)
 
     def find(
         self,
