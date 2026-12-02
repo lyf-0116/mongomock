@@ -4,6 +4,7 @@ import functools
 import itertools
 import json
 import math
+import re
 import time
 import warnings
 from collections import OrderedDict
@@ -451,12 +452,10 @@ class BulkOperationBuilder:
         hint=None,
         sort=None,
     ):
-        if array_filters:
-            raise_not_implemented(
-                'array_filters', 'Array filters are not implemented in mongomock yet.'
-            )
         write_operation = BulkWriteOperation(self, selector, is_upsert=upsert)
-        write_operation.register_update_op(doc, multi, hint=hint, sort=sort)
+        write_operation.register_update_op(
+            doc, multi, hint=hint, sort=sort, array_filters=array_filters
+        )
 
     def add_replace(self, selector, doc, upsert, collation=None, hint=None, sort=None):
         write_operation = BulkWriteOperation(self, selector, is_upsert=upsert)
@@ -807,10 +806,6 @@ class Collection:
                 'The collation argument of update is valid but has not been implemented in '
                 'mongomock yet',
             )
-        if array_filters:
-            raise_not_implemented(
-                'array_filters', 'Array filters are not implemented in mongomock yet.'
-            )
         if let:
             raise_not_implemented(
                 'let',
@@ -865,7 +860,13 @@ class Collection:
             if isinstance(document, list):
                 self._apply_update_pipeline(existing_document, document, session)
             else:
-                self._apply_update_document(existing_document, spec, document, was_insert)
+                self._apply_update_document(
+                    existing_document,
+                    spec,
+                    document,
+                    was_insert,
+                    array_filters=array_filters,
+                )
 
             if was_insert:
                 upserted_id = self._insert(existing_document)
@@ -917,7 +918,9 @@ class Collection:
         existing_document.clear()
         existing_document.update(new_document)
 
-    def _apply_update_document(self, existing_document, spec, document, was_insert):  # noqa: C901
+    def _apply_update_document(  # noqa: C901
+        self, existing_document, spec, document, was_insert, array_filters=None
+    ):
         """Apply document, which is an update document, to existing_document.
 
         This method updates existing_document in-place.
@@ -929,7 +932,13 @@ class Collection:
             if k in _updaters:
                 updater = _updaters[k]
                 subdocument = self._update_document_fields_with_positional_awareness(
-                    existing_document, v, spec, updater, subdocument
+                    existing_document,
+                    v,
+                    spec,
+                    updater,
+                    subdocument,
+                    array_filters=array_filters,
+                    was_insert=was_insert,
                 )
 
             elif k == '$rename':
@@ -946,15 +955,30 @@ class Collection:
                 if not was_insert:
                     continue
                 subdocument = self._update_document_fields_with_positional_awareness(
-                    existing_document, v, spec, _set_updater, subdocument
+                    existing_document,
+                    v,
+                    spec,
+                    _set_updater,
+                    subdocument,
+                    array_filters=array_filters,
+                    was_insert=was_insert,
                 )
 
             elif k == '$currentDate':
                 subdocument = self._update_document_fields_with_positional_awareness(
-                    existing_document, v, spec, _current_date_updater, subdocument
+                    existing_document,
+                    v,
+                    spec,
+                    _current_date_updater,
+                    subdocument,
+                    array_filters=array_filters,
+                    was_insert=was_insert,
                 )
 
             elif k == '$addToSet':
+                v = self._expand_positional_update_fields(
+                    existing_document, v, spec, array_filters, was_insert
+                )
                 for field, value in v.items():
                     nested_field_list = field.rsplit('.')
                     if len(nested_field_list) == 1:
@@ -1004,6 +1028,9 @@ class Collection:
 
                         subdocument[nested_field_list[-1]] = push_results
             elif k == '$pull':
+                v = self._expand_positional_update_fields(
+                    existing_document, v, spec, array_filters, was_insert
+                )
                 for field, value in v.items():
                     nested_field_list = field.rsplit('.')
                     # nested fields includes a positional element
@@ -1056,6 +1083,9 @@ class Collection:
                                 if value == obj:
                                     arr.remove(obj)
             elif k == '$pullAll':
+                v = self._expand_positional_update_fields(
+                    existing_document, v, spec, array_filters, was_insert
+                )
                 for field, value in v.items():
                     nested_field_list = field.rsplit('.')
                     if len(nested_field_list) == 1:
@@ -1074,6 +1104,9 @@ class Collection:
                                 obj for obj in arr if obj not in value
                             ]
             elif k == '$push':
+                v = self._expand_positional_update_fields(
+                    existing_document, v, spec, array_filters, was_insert
+                )
                 for field, value in v.items():
                     # Find the place where to push.
                     nested_field_list = field.rsplit('.')
@@ -1173,6 +1206,23 @@ class Collection:
         '$' is the positional operator, so we use the $elemMatch in the spec to find the right
         subdocument in the array.
         """
+        if '$' not in nested_field_list:
+            parent_doc = existing_document
+            for subfield in nested_field_list[:-1]:
+                if isinstance(parent_doc, list):
+                    parent_doc = parent_doc[int(subfield)]
+                elif isinstance(parent_doc, dict):
+                    parent_doc = parent_doc.setdefault(subfield, {})
+                else:
+                    raise WriteError(
+                        'The positional operator did not find the match needed from the query'
+                    )
+
+            field = nested_field_list[-1]
+            if isinstance(parent_doc, list):
+                field = int(field)
+            return parent_doc, field
+
         # Current document in view.
         doc = existing_document
         # Previous document in view.
@@ -1454,60 +1504,133 @@ class Collection:
         for k, v in fields.items():
             self._update_document_single_field(doc, k, v, updater)
 
-    def _update_document_fields_positional(self, doc, fields, spec, updater, subdocument=None):
-        """Implements the $set behavior on an existing document"""
-        for k, v in fields.items():
-            if '$' in k:
-                field_name_parts = k.split('.')
-                if not subdocument:
-                    current_doc = doc
-                    subspec = spec
-                    for part in field_name_parts[:-1]:
-                        if part == '$':
-                            subspec_dollar = subspec.get('$elemMatch', subspec)
-                            for item in current_doc:
-                                if filter_applies(subspec_dollar, item):
-                                    current_doc = item
-                                    break
-                            continue
-
-                        new_spec = {}
-                        for el in subspec:
-                            if el.startswith(part):
-                                if len(el.split('.')) > 1:
-                                    new_spec['.'.join(el.split('.')[1:])] = subspec[el]
-                                else:
-                                    new_spec = subspec[el]
-                        subspec = new_spec
-                        current_doc = current_doc[part]
-
-                    subdocument = current_doc
-                    if field_name_parts[-1] == '$' and isinstance(subdocument, list):
-                        for i, doc in enumerate(subdocument):
-                            subspec_dollar = subspec.get('$elemMatch', subspec)
-                            if filter_applies(subspec_dollar, doc):
-                                subdocument[i] = v
-                                break
-                        continue
-
-                updater(subdocument, field_name_parts[-1], v, codec_options=self.codec_options)
-                continue
-            # otherwise, we handle it the standard way
-            self._update_document_single_field(doc, k, v, updater)
-
+    def _update_document_fields_positional(
+        self,
+        doc,
+        fields,
+        spec,
+        updater,
+        subdocument=None,
+        array_filters=None,
+        was_insert=False,
+    ):
+        """Implements the $set behavior on an existing document."""
+        fields = self._expand_positional_update_fields(doc, fields, spec, array_filters, was_insert)
+        self._update_document_fields(doc, fields, updater)
         return subdocument
 
     def _update_document_fields_with_positional_awareness(
-        self, existing_document, v, spec, updater, subdocument
+        self,
+        existing_document,
+        v,
+        spec,
+        updater,
+        subdocument,
+        array_filters=None,
+        was_insert=False,
     ):
         positional = any('$' in key for key in v)
 
         if positional:
             return self._update_document_fields_positional(
-                existing_document, v, spec, updater, subdocument
+                existing_document,
+                v,
+                spec,
+                updater,
+                subdocument,
+                array_filters=array_filters,
+                was_insert=was_insert,
             )
         self._update_document_fields(existing_document, v, updater)
         return subdocument
+
+    def _expand_positional_update_fields(
+        self, doc, fields, spec, array_filters=None, was_insert=False
+    ):
+        """Replace positional path components with the concrete matching indices."""
+        expanded = {}
+        for field, value in fields.items():
+            parts = field.split('.')
+            if not any(_is_positional_part(part) for part in parts):
+                expanded[field] = value
+                continue
+
+            paths = self._resolve_positional_field_paths(doc, parts, spec, array_filters)
+            if not paths:
+                if was_insert:
+                    path = field.split('$', 1)[0].rstrip('.')
+                    raise WriteError(
+                        f"The path '{path}' must exist in the document in order "
+                        'to apply array updates.'
+                    )
+                continue
+            for path in paths:
+                expanded[path] = value
+        return expanded
+
+    def _resolve_positional_field_paths(self, doc, parts, spec, array_filters=None):
+        """Return concrete field paths for the positional parts in ``parts``."""
+        array_filters = array_filters or []
+        results = []
+
+        def walk(node, index, concrete_parts, query_path):
+            if index == len(parts):
+                results.append('.'.join(concrete_parts))
+                return
+
+            part = parts[index]
+            if _is_positional_part(part):
+                if not isinstance(node, list):
+                    return
+
+                if part == '$':
+                    matches = _find_positional_index(spec, query_path, node)
+                    if matches is None:
+                        raise WriteError(
+                            'The positional operator did not find the match needed from the query'
+                        )
+                    indices = [matches]
+                elif part == '$[]':
+                    indices = list(range(len(node)))
+                else:
+                    filter_id = _parse_array_filter_id(part)
+                    filter_spec = _lookup_array_filter(array_filters, filter_id, '.'.join(parts))
+                    indices = [
+                        item_index
+                        for item_index, item in enumerate(node)
+                        if _array_filter_applies(filter_spec, filter_id, item)
+                    ]
+
+                for item_index in indices:
+                    walk(
+                        node[item_index],
+                        index + 1,
+                        [*concrete_parts, str(item_index)],
+                        query_path,
+                    )
+                return
+
+            if isinstance(node, Mapping):
+                if part not in node:
+                    if not any(_is_positional_part(rest) for rest in parts[index + 1 :]):
+                        results.append('.'.join(concrete_parts + parts[index:]))
+                    return
+                child = node[part]
+            elif isinstance(node, list):
+                try:
+                    item_index = int(part)
+                except ValueError:
+                    return
+                if item_index < 0 or item_index >= len(node):
+                    return
+                child = node[item_index]
+            else:
+                return
+
+            walk(child, index + 1, [*concrete_parts, part], [*query_path, part])
+
+        walk(doc, 0, [], [])
+        return results
 
     def _update_document_single_field(self, doc, field_name, field_value, updater):
         field_name_parts = field_name.split('.')
@@ -1646,7 +1769,7 @@ class Collection:
         if remove:
             self.delete_one(query)
         else:
-            updated = self._update(query, update, upsert)
+            updated = self._update(query, update, upsert, array_filters=kwargs.get('array_filters'))
             if updated['upserted']:
                 query = {'_id': updated['upserted']}
 
@@ -2371,6 +2494,156 @@ class Cursor:
         if allow_disk_use is not None and not isinstance(allow_disk_use, bool):
             raise TypeError('allow_disk_use must be a bool')
         return self
+
+
+_ARRAY_FILTER_PATTERN = re.compile(r'^\$\[([a-z][a-zA-Z0-9]*)\]$')
+
+
+def _is_positional_part(part):
+    return part in ('$', '$[]') or _ARRAY_FILTER_PATTERN.match(part) is not None
+
+
+def _parse_array_filter_id(part):
+    match = _ARRAY_FILTER_PATTERN.match(part)
+    return match.group(1) if match else None
+
+
+def _expression_references_identifier(expression, filter_id):
+    if isinstance(expression, str):
+        return (
+            expression == f'${filter_id}'
+            or expression.startswith(f'${filter_id}.')
+            or expression == f'$${filter_id}'
+            or expression.startswith(f'$${filter_id}.')
+        )
+    if isinstance(expression, Mapping):
+        return any(
+            _expression_references_identifier(value, filter_id) for value in expression.values()
+        )
+    if isinstance(expression, (list, tuple)):
+        return any(_expression_references_identifier(value, filter_id) for value in expression)
+    return False
+
+
+def _filter_doc_uses_identifier(filter_doc, filter_id):
+    if not isinstance(filter_doc, Mapping):
+        return False
+    for key, value in filter_doc.items():
+        if key == filter_id or key.startswith(f'{filter_id}.'):
+            return True
+        if key == '$expr' and _expression_references_identifier(value, filter_id):
+            return True
+        if (
+            key in ('$and', '$or', '$nor')
+            and isinstance(value, (list, tuple))
+            and any(_filter_doc_uses_identifier(sub_filter, filter_id) for sub_filter in value)
+        ):
+            return True
+    return False
+
+
+def _lookup_array_filter(array_filters, filter_id, path):
+    for filter_doc in array_filters or []:
+        if _filter_doc_uses_identifier(filter_doc, filter_id):
+            return filter_doc
+    raise WriteError(f"No array filter found for identifier '{filter_id}' in path '{path}'")
+
+
+def _array_filter_applies(filter_spec, filter_id, item, user_vars=None):
+    try:
+        return filter_applies(filter_spec, {filter_id: item}, user_vars=user_vars)
+    except (TypeError, OperationFailure):
+        return False
+
+
+def _collect_array_query_predicates(query, path_parts, user_vars=None):
+    """Build predicates that select elements of the array at ``path_parts``."""
+    if not isinstance(query, Mapping):
+        return []
+
+    path = '.'.join(path_parts)
+    predicates = []
+    for key, value in query.items():
+        if key == '$and':
+            for sub_filter in value or []:
+                predicates.extend(
+                    _collect_array_query_predicates(sub_filter, path_parts, user_vars)
+                )
+            continue
+
+        if key in ('$or', '$nor'):
+            branches = []
+            for sub_filter in value or []:
+                branch = _collect_array_query_predicates(sub_filter, path_parts, user_vars)
+                if branch:
+                    branches.append(branch)
+            if branches:
+                if key == '$or':
+                    predicates.append(
+                        lambda item, branches=branches: any(
+                            all(predicate(item) for predicate in branch) for branch in branches
+                        )
+                    )
+                else:
+                    predicates.append(
+                        lambda item, branches=branches: (
+                            not any(
+                                all(predicate(item) for predicate in branch) for branch in branches
+                            )
+                        )
+                    )
+            continue
+
+        if key == path:
+            if isinstance(value, Mapping) and '$elemMatch' in value:
+                elem_match = value['$elemMatch']
+                predicates.append(
+                    lambda item, elem_match=elem_match: filter_applies(
+                        elem_match, item, user_vars=user_vars
+                    )
+                )
+            else:
+                predicates.append(
+                    lambda item, value=value: filter_applies(
+                        {'__value': value}, {'__value': item}, user_vars=user_vars
+                    )
+                )
+            continue
+
+        if key.startswith(path + '.'):
+            sub_key = key[len(path) + 1 :]
+            predicates.append(
+                lambda item, sub_key=sub_key, value=value: (
+                    isinstance(item, Mapping)
+                    and filter_applies({sub_key: value}, item, user_vars=user_vars)
+                )
+            )
+            continue
+
+        if (
+            len(path_parts) > 1
+            and key == path_parts[0]
+            and isinstance(value, Mapping)
+            and '$elemMatch' in value
+        ):
+            predicates.extend(
+                _collect_array_query_predicates(value['$elemMatch'], path_parts[1:], user_vars)
+            )
+
+    return predicates
+
+
+def _find_positional_index(spec, path_parts, array, user_vars=None):
+    predicates = _collect_array_query_predicates(spec, path_parts, user_vars)
+    if not predicates:
+        return None
+    for item_index, item in enumerate(array):
+        try:
+            if all(predicate(item) for predicate in predicates):
+                return item_index
+        except (OperationFailure, TypeError):
+            continue
+    return None
 
 
 def _set_updater(doc, field_name, value, codec_options=None):

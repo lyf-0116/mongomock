@@ -1044,11 +1044,59 @@ class CollectionAPITest(TestCase):
             update={'$set': {'a': 0}},
             array_filters=None,
         )
-        with self.assertRaises(NotImplementedError):
-            self.db.collection.update_many(
-                filter={'a': 1},
-                update={'$set': {'c.$[e]': 0}},
-                array_filters=[{'e': {'$lt': 5}}],
+        self.db.collection.update_many(
+            filter={'a': 0},
+            update={'$set': {'c.$[e]': 0}},
+            array_filters=[{'e': {'$lt': 5}}],
+        )
+        self.assert_documents(
+            [{'a': 0, 'c': [0, 5, 6]}, {'a': 0, 'c': [0, 0, 5]}, {'a': 2, 'c': [12, 15]}]
+        )
+
+    def test__update_all_positional_array(self):
+        self.db.collection.insert_one(
+            {'_id': 1, 'prices': [{'sku': 'a', 'price': 1}, {'sku': 'b', 'price': 2}]}
+        )
+        self.db.collection.update_one({'_id': 1}, {'$set': {'prices.$[].price': 10}})
+        self.assert_document_stored(
+            1,
+            {
+                'prices': [{'sku': 'a', 'price': 10}, {'sku': 'b', 'price': 10}],
+            },
+        )
+
+    def test__update_filtered_positional_nested_arrays(self):
+        self.db.collection.insert_one(
+            {
+                '_id': 1,
+                'groups': [
+                    {'id': 1, 'prices': [{'sku': 'a', 'price': 1}, {'sku': 'b', 'price': 2}]},
+                    {'id': 2, 'prices': [{'sku': 'a', 'price': 3}, {'sku': 'b', 'price': 4}]},
+                ],
+            }
+        )
+        self.db.collection.update_one(
+            {'_id': 1},
+            {'$set': {'groups.$[group].prices.$[price].price': 20}},
+            array_filters=[{'group.id': 2}, {'price.sku': 'b'}],
+        )
+        self.assert_document_stored(
+            1,
+            {
+                'groups': [
+                    {'id': 1, 'prices': [{'sku': 'a', 'price': 1}, {'sku': 'b', 'price': 2}]},
+                    {'id': 2, 'prices': [{'sku': 'a', 'price': 3}, {'sku': 'b', 'price': 20}]},
+                ],
+            },
+        )
+
+    def test__update_filtered_positional_upsert_without_match(self):
+        with self.assertRaises(mongomock.WriteError):
+            self.db.collection.update_one(
+                {'_id': 1, 'prices': [{'sku': 'a', 'price': 1}]},
+                {'$set': {'prices.$[price].price': 20}},
+                array_filters=[{'price.sku': 'b'}],
+                upsert=True,
             )
 
     def test__update_many_let(self):
@@ -2739,6 +2787,40 @@ class CollectionAPITest(TestCase):
                 'upserted': [{'_id': docs[0]['_id'], 'index': 0}],
                 'nRemoved': 0,
                 'nInserted': 0,
+            },
+        )
+
+    @skipIf(not helpers.HAVE_PYMONGO, 'pymongo not installed')
+    def test__bulk_write_update_with_array_filters(self):
+        self.db.collection.insert_one(
+            {
+                '_id': 1,
+                'prices': [
+                    {'sku': 'a', 'price': 1},
+                    {'sku': 'b', 'price': 2},
+                    {'sku': 'a', 'price': 3},
+                ],
+            }
+        )
+        operations = [
+            pymongo.UpdateOne(
+                {'_id': 1},
+                {'$set': {'prices.$[price].price': 10}},
+                array_filters=[{'price.sku': 'a'}],
+            )
+        ]
+        result = self.db.collection.bulk_write(operations)
+
+        self.assertEqual(result.matched_count, 1)
+        self.assertEqual(result.modified_count, 1)
+        self.assert_document_stored(
+            1,
+            {
+                'prices': [
+                    {'sku': 'a', 'price': 10},
+                    {'sku': 'b', 'price': 2},
+                    {'sku': 'a', 'price': 10},
+                ],
             },
         )
 
